@@ -4,9 +4,13 @@
 package configupload
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -25,6 +29,7 @@ func TestUpload(t *testing.T) {
 	const capability = "http://upload.invalid/archive?token=CAPABILITY_SECRET"
 	const create = "POST /api/v2/workspaces/ws-test/configuration-versions"
 	const read = "GET /api/v2/configuration-versions/cv-test"
+	const configContents = "# config upload test\n"
 	for _, tt := range []struct {
 		name        string
 		status      string
@@ -104,16 +109,19 @@ func TestUpload(t *testing.T) {
 			dir := t.TempDir()
 			if tt.missingDir {
 				dir = filepath.Join(dir, "missing")
+			} else {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf"), []byte(configContents), 0o600))
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			var packed *tfe.PackedConfig
+			uploaded := false
 			if !tt.realUpload {
-				uploader.uploadConfig = func(_ context.Context, version models.ConfigurationVersionsable, config *tfe.PackedConfig) error {
+				uploader.uploadConfig = func(_ context.Context, version models.ConfigurationVersionsable, src io.ReaderAt, size int64) error {
+					uploaded = true
 					require.Equal(t, int32(1), creates.Load())
 					require.Equal(t, int32(0), reads.Load())
 					require.Equal(t, "cv-test", *version.GetId())
-					packed = config
+					assertConfigArchive(t, src, size, configContents)
 					if tt.cancel {
 						cancel()
 						return ctx.Err()
@@ -139,17 +147,18 @@ func TestUpload(t *testing.T) {
 			}
 			if tt.missingDir {
 				assert.Zero(t, creates.Load())
-				assert.Nil(t, packed)
+				assert.False(t, uploaded)
 				return
 			}
 			if tt.createError {
 				assert.Equal(t, int32(1), creates.Load())
 				assert.Zero(t, reads.Load())
-				assert.Nil(t, packed)
+				assert.False(t, uploaded)
 				assert.Empty(t, result.ID)
 				return
 			}
 			require.Equal(t, "cv-test", result.ID)
+			assert.Equal(t, !tt.realUpload, uploaded)
 			if err != nil {
 				assert.ErrorContains(t, err, result.ID)
 			}
@@ -172,10 +181,30 @@ func TestUpload(t *testing.T) {
 			if tt.cancel {
 				assert.ErrorIs(t, err, context.Canceled)
 			}
-			if packed != nil {
-				assert.ErrorContains(t, api.UploadConfig(context.Background(), models.NewConfigurationVersions(), packed), "closed")
-			}
 		})
+	}
+}
+
+func assertConfigArchive(t *testing.T, src io.ReaderAt, size int64, wantContents string) {
+	t.Helper()
+	require.Positive(t, size)
+	var extra [1]byte
+	n, err := src.ReadAt(extra[:], size)
+	require.Zero(t, n)
+	require.ErrorIs(t, err, io.EOF)
+	archive, err := gzip.NewReader(io.NewSectionReader(src, 0, size))
+	require.NoError(t, err)
+	defer archive.Close()
+	files := tar.NewReader(archive)
+	for {
+		header, err := files.Next()
+		require.NoError(t, err, "expected main.tf in the config archive")
+		if header.Name == "main.tf" || header.Name == "./main.tf" {
+			contents, err := io.ReadAll(files)
+			require.NoError(t, err)
+			assert.Equal(t, wantContents, string(contents))
+			return
+		}
 	}
 }
 

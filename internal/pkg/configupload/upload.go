@@ -5,9 +5,11 @@
 package configupload
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"time"
 
@@ -56,7 +58,7 @@ type Result struct {
 // to construct one.
 type Uploader struct {
 	api          *tfe.Client
-	uploadConfig func(context.Context, models.ConfigurationVersionsable, *tfe.PackedConfig) error
+	uploadConfig func(context.Context, models.ConfigurationVersionsable, io.ReaderAt, int64) error
 }
 
 // NewUploader returns an uploader that uses api for config version requests.
@@ -69,18 +71,7 @@ func NewUploader(api *tfe.Client) *Uploader {
 // If the server returns a valid config version ID, Upload includes that ID in
 // the result even if the upload or wait fails. It does not delete the version.
 func (u *Uploader) Upload(ctx context.Context, workspaceID, configDir string, opts Options) (Result, error) {
-	packed, err := tfe.PackConfig(ctx, configDir)
-	if err != nil {
-		return Result{}, err
-	}
-	// Release the archive before polling. Polling does not need its bytes.
-	result, err := u.createAndUpload(ctx, workspaceID, packed, opts)
-	if closeErr := packed.Close(); closeErr != nil {
-		if result.ID != "" {
-			closeErr = fmt.Errorf("close packed config for %s: %w", result.ID, closeErr)
-		}
-		err = errors.Join(err, closeErr)
-	}
+	result, err := u.createAndUpload(ctx, workspaceID, configDir, opts)
 	if err != nil || opts.NoWait {
 		return result, err
 	}
@@ -95,7 +86,13 @@ func (u *Uploader) Upload(ctx context.Context, workspaceID, configDir string, op
 	return result, nil
 }
 
-func (u *Uploader) createAndUpload(ctx context.Context, workspaceID string, packed *tfe.PackedConfig, opts Options) (Result, error) {
+func (u *Uploader) createAndUpload(ctx context.Context, workspaceID, configDir string, opts Options) (Result, error) {
+	var archive bytes.Buffer
+	size, err := tfe.PackConfig(ctx, configDir, &archive)
+	if err != nil {
+		return Result{}, err
+	}
+
 	attrs := models.NewConfigurationVersions_attributes()
 	attrs.SetAutoQueueRuns(&opts.AutoQueueRun)
 	attrs.SetSpeculative(&opts.Speculative)
@@ -130,7 +127,7 @@ func (u *Uploader) createAndUpload(ctx context.Context, workspaceID string, pack
 	if attrs := version.GetAttributes(); attrs != nil && attrs.GetStatus() != nil {
 		result.Status = attrs.GetStatus().String()
 	}
-	if err := u.uploadConfig(ctx, version, packed); err != nil {
+	if err := u.uploadConfig(ctx, version, bytes.NewReader(archive.Bytes()), size); err != nil {
 		return result, fmt.Errorf("config version %s was created, but its upload failed: %w", result.ID, err)
 	}
 	return result, nil
